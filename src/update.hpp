@@ -79,8 +79,11 @@ inline bool restart(std::wstring cmd) {
     return true;
 }
 
+enum Status { FAILED, CURRENT, UPDATED };
+
 // Скачивает новую версию и подменяет exe. true — нужно перезапуститься.
-inline bool apply() {
+inline bool apply(int* status = nullptr) {
+    if (status) *status = FAILED;
     std::wstring self = exePath(), old = self + L".old";
     DeleteFileW(old.c_str());  // остаток прошлого обновления
     std::string repo = APP_REPO;
@@ -90,7 +93,11 @@ inline bool apply() {
     std::string info;
     if (!download(base + L"latest/download/version.txt", info)) return false;
     char ver[32] = {}, hash[65] = {};
-    if (sscanf(info.c_str(), "%31s %64s", ver, hash) != 2 || !newer(ver, APP_VERSION)) return false;
+    if (sscanf(info.c_str(), "%31s %64s", ver, hash) != 2) return false;
+    if (!newer(ver, APP_VERSION)) {
+        if (status) *status = CURRENT;
+        return false;
+    }
 
     std::string v = ver, exe;
     if (!download(base + L"download/v" + std::wstring(v.begin(), v.end()) + L"/CollectionScanner.exe", exe) ||
@@ -112,6 +119,7 @@ inline bool apply() {
         MoveFileW(old.c_str(), self.c_str());
         return false;
     }
+    if (status) *status = UPDATED;
     return true;
 }
 
