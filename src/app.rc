@@ -57,3 +57,6 @@
 156 RCDATA "../icons/56.png"
 157 RCDATA "../icons/57.png"
 158 RCDATA "../icons/58.png"
+
+1 ICON "app.ico"
+200 RCDATA "logo.png"

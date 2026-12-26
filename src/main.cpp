@@ -2,6 +2,7 @@
 #include <windowsx.h>
 #include <objidl.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 #include <algorithm>
 using std::min; using std::max;
 #include <gdiplus.h>
@@ -23,7 +24,15 @@ static std::vector<int> have(N,0); static int found=0,unknownCells=0,scroll=0,ho
 static bool scanned=false,updating=false,pending=false;
 static ULONGLONG nextScan,nextUpd; static std::wstring updText=L"Обновления проверены при запуске";
 static float ui=1;
+static Bitmap* logo; static NOTIFYICONDATAW nid; static UINT taskbarMsg; static bool told=false;
+static const UINT WM_TRAY=WM_APP+1;
 
+static void loadLogo(){
+    HRSRC r=FindResourceW(nullptr,MAKEINTRESOURCEW(200),RT_RCDATA);
+    HGLOBAL g=GlobalAlloc(GMEM_MOVEABLE,SizeofResource(nullptr,r));
+    memcpy(GlobalLock(g),LockResource(LoadResource(nullptr,r)),SizeofResource(nullptr,r)); GlobalUnlock(g);
+    IStream* st; CreateStreamOnHGlobal(g,TRUE,&st); logo=new Bitmap(st);   // поток живёт вместе с картинкой
+}
 static void loadIcons(){
     for(int i=0;i<N;i++){
         HRSRC r=FindResourceW(nullptr,MAKEINTRESOURCEW(100+i),RT_RCDATA);
@@ -57,6 +66,21 @@ static void scan(bool force){
     redraw();
 }
 
+static void showWindow(){ ShowWindow(win,IsIconic(win)?SW_RESTORE:SW_SHOW); SetForegroundWindow(win); }
+static void addTray(){
+    nid={}; nid.cbSize=sizeof(nid); nid.hWnd=win; nid.uID=1; nid.uFlags=NIF_MESSAGE|NIF_ICON|NIF_TIP;
+    nid.uCallbackMessage=WM_TRAY;
+    nid.hIcon=(HICON)LoadImageW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(1),IMAGE_ICON,GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),0);
+    wcscpy(nid.szTip,L"Сканер коллекций"); Shell_NotifyIconW(NIM_ADD,&nid);
+}
+static void trayMenu(){
+    HMENU m=CreatePopupMenu(); POINT p; GetCursorPos(&p);
+    AppendMenuW(m,MF_STRING,1,L"Открыть"); AppendMenuW(m,MF_STRING,2,L"Сканировать (F6)");
+    AppendMenuW(m,MF_SEPARATOR,0,nullptr); AppendMenuW(m,MF_STRING,3,L"Выход");
+    SetForegroundWindow(win);
+    int id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,win,nullptr); DestroyMenu(m);
+    if(id==1) showWindow(); if(id==2) scan(true); if(id==3) DestroyWindow(win);
+}
 static int got(int c,int& need){ int g=0; need=0; for(int k=0;k<COLS[c].n;k++){g+=min(have[COLS[c].item[k]],COLS[c].qty[k]); need+=COLS[c].qty[k];} return g; }
 static std::vector<int> visibleCols(){
     std::vector<int> v; for(int i=0;i<NC;i++){int n; if(got(i,n)) v.push_back(i);}
@@ -115,9 +139,10 @@ static void paint(Graphics& g){
         :L"Выбери область инвентаря.\nДальше сканирование идёт само раз в 5 секунд.",RectF(16,LIST_Y,728,200),15,MUTED,false,1);
 
     SolidBrush bg(BG); g.FillRectangle(&bg,0,0,W,LIST_Y);   // шапка поверх прокрутки
-    text(g,L"Сканер коллекций",RectF(16,14,400,30),22,TXT,true);
+    g.DrawImage(logo,RectF(16,16,44,44));
+    text(g,L"Сканер коллекций",RectF(70,14,320,30),22,TXT,true);
     std::string ver=APP_VERSION;
-    text(g,L"v"+std::wstring(ver.begin(),ver.end())+(full?L"  •  весь экран":IsRectEmpty(&area)?L"  •  область не выбрана":L"  •  область выбрана"),RectF(16,44,400,20),12,MUTED);
+    text(g,L"v"+std::wstring(ver.begin(),ver.end())+(full?L"  •  весь экран":IsRectEmpty(&area)?L"  •  область не выбрана":L"  •  область выбрана"),RectF(70,42,340,20),12,MUTED);
     text(g,updText,RectF(380,16,364,28),12,MUTED,false,2);
     box(g,B_AREA,10,hover==1?ACC2:ACC); text(g,L"Выбрать область",B_AREA,14,Color(255,255,255,255),true,1);
     box(g,B_SCAN,10,PANEL,hover==2?ACC:LINE); text(g,L"Сканировать  F6",B_SCAN,14,TXT,true,1);
@@ -151,7 +176,8 @@ static void checkUpdate(){
 }
 static void relaunch(){
     pending=false; save(); UnregisterHotKey(win,1);
-    if(update::restart(GetCommandLineW())) DestroyWindow(win);
+    std::wstring cmd=L"\""+update::exePath()+L"\" --updated"+(IsWindowVisible(win)?L"":L" --tray");
+    if(update::restart(cmd)) DestroyWindow(win);
     else { RegisterHotKey(win,1,0,VK_F6); updText=L"Обновлено — перезапусти программу"; redraw(); }
 }
 static POINT a,b; static bool drag;
@@ -172,7 +198,15 @@ static int hit(LPARAM l){
     return B_AREA.Contains(p)?1:B_SCAN.Contains(p)?2:T_AUTO.Contains(p)?3:T_FULL.Contains(p)?4:0;
 }
 static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
+    if(taskbarMsg&&m==taskbarMsg){ addTray(); return 0; }   // проводник перезапустился
     switch(m){
+    case WM_CLOSE: ShowWindow(h,SW_HIDE);
+        if(!told){ told=true; nid.uFlags=NIF_INFO; wcscpy(nid.szInfoTitle,L"Сканер коллекций");
+            wcscpy(nid.szInfo,L"Программа работает в трее. Выход — правой кнопкой по значку.");
+            Shell_NotifyIconW(NIM_MODIFY,&nid); }
+        return 0;
+    case WM_TRAY: if(l==WM_LBUTTONUP||l==WM_LBUTTONDBLCLK) showWindow(); if(l==WM_RBUTTONUP) trayMenu(); return 0;
+    case WM_APP+2: showWindow(); return 0;
     case WM_PAINT:{ PAINTSTRUCT ps; HDC dc=BeginPaint(h,&ps); RECT rc; GetClientRect(h,&rc);
         if(rc.right>0&&rc.bottom>0){ Bitmap back(rc.right,rc.bottom,PixelFormat32bppPARGB);
             { Graphics g(&back); g.ScaleTransform(ui,ui); paint(g); }
@@ -202,27 +236,31 @@ static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
         if(w==update::UPDATED){ pending=true; updText=L"Обновление установлено, перезапуск…"; }
         else { swprintf(s,80,w==update::CURRENT?L"Версия актуальна • %02d:%02d":L"Обновление недоступно • %02d:%02d",t.wHour,t.wMinute); updText=s; }
         redraw(); return 0; }
-    case WM_DESTROY: PostQuitMessage(0); return 0;
+    case WM_DESTROY: Shell_NotifyIconW(NIM_DELETE,&nid); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(h,m,w,l);
 }
-int WINAPI wWinMain(HINSTANCE in,HINSTANCE,PWSTR,int){
+int WINAPI wWinMain(HINSTANCE in,HINSTANCE,PWSTR args,int){
     SetProcessDPIAware();
+    if(!wcsstr(args,L"--updated"))   // вторая копия не нужна: открываем уже запущенную
+        if(HWND other=FindWindowW(L"rrs",nullptr)){ AllowSetForegroundWindow(ASFW_ANY); PostMessageW(other,WM_APP+2,0,0); return 0; }
     if(update::apply()&&update::restart(GetCommandLineW())) return 0;
     ULONG_PTR tok; GdiplusStartupInput gi; GdiplusStartup(&tok,&gi,nullptr);
-    loadIcons();
+    loadIcons(); loadLogo();
     ini=update::exePath()+L".area"; cfg=update::exePath()+L".cfg";
     if(FILE*f=_wfopen(ini.c_str(),L"r")){ if(fscanf(f,"%ld %ld %ld %ld",&area.left,&area.top,&area.right,&area.bottom)!=4) area={}; fclose(f);}
     if(FILE*f=_wfopen(cfg.c_str(),L"r")){ int x=1,y=0; if(fscanf(f,"%d %d",&x,&y)==2){automatic=x;full=y;} fclose(f);}
     HDC dc=GetDC(nullptr); ui=GetDeviceCaps(dc,LOGPIXELSX)/96.f; ReleaseDC(nullptr,dc);
     ui=min(ui,(GetSystemMetrics(SM_CYSCREEN)-110)/float(H));   // чтобы окно влезало в экран
-    WNDCLASSW c={}; c.hInstance=in; c.lpfnWndProc=proc; c.lpszClassName=L"rrs"; c.hCursor=LoadCursor(0,IDC_ARROW); RegisterClassW(&c);
+    WNDCLASSW c={}; c.hInstance=in; c.lpfnWndProc=proc; c.lpszClassName=L"rrs"; c.hIcon=LoadIconW(in,MAKEINTRESOURCEW(1)); c.hCursor=LoadCursor(0,IDC_ARROW); RegisterClassW(&c);
     c.lpfnWndProc=selProc; c.lpszClassName=L"sel"; c.hbrBackground=(HBRUSH)GetStockObject(BLACK_BRUSH); c.hCursor=LoadCursor(0,IDC_CROSS); RegisterClassW(&c);
     DWORD st=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX; RECT r={0,0,LONG(W*ui),LONG(H*ui)}; AdjustWindowRect(&r,st,FALSE);
     win=CreateWindowW(L"rrs",L"Сканер коллекций",st,100,40,r.right-r.left,r.bottom-r.top,0,0,in,0);
     BOOL dark=TRUE; DwmSetWindowAttribute(win,20,&dark,sizeof(dark));
     SetWindowDisplayAffinity(win,0x11);   // окно не попадает в захват и не распознаёт само себя
     nextScan=GetTickCount64()+2000; nextUpd=GetTickCount64()+UPD_MS;
-    RegisterHotKey(win,1,0,VK_F6); SetTimer(win,1,1000,0); ShowWindow(win,SW_SHOW);
+    RegisterHotKey(win,1,0,VK_F6); SetTimer(win,1,1000,0);
+    taskbarMsg=RegisterWindowMessageW(L"TaskbarCreated"); addTray();
+    if(!wcsstr(args,L"--tray")) ShowWindow(win,SW_SHOW);
     MSG m; while(GetMessageW(&m,0,0,0)>0){TranslateMessage(&m);DispatchMessageW(&m);} return 0;
 }
