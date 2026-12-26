@@ -1,0 +1,30 @@
+name: release
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: release
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read version
+        id: ver
+        run: |
+          V=$(tr -d ' \r\n' < VERSION)
+          echo "v=$V" >> "$GITHUB_OUTPUT"
+          if gh release view "v$V" >/dev/null 2>&1; then echo "new=false" >> "$GITHUB_OUTPUT"; else echo "new=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Build
+        if: steps.ver.outputs.new == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-mingw-w64-x86-64
+          bash build.sh "${{ steps.ver.outputs.v }}"
+      - name: Publish release
+        if: steps.ver.outputs.new == 'true'
+        run: gh release create "v${{ steps.ver.outputs.v }}" CollectionScanner.exe version.txt --target "$GITHUB_SHA" --title "v${{ steps.ver.outputs.v }}" --generate-notes
