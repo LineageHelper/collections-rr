@@ -10,17 +10,21 @@ using std::min; using std::max;
 #include <string>
 #include "data.h"
 #include "match.h"
+#include "count.h"
 #include "update.hpp"
 using namespace Gdiplus;
 
 static const int N=sizeof(ITEMS)/sizeof(*ITEMS), NC=sizeof(COLS)/sizeof(*COLS);
+static const ULONGLONG MEM_MS=5*60*1000;
 static const ULONGLONG SCAN_MS=5*1000, UPD_MS=20*60*1000;
-static const int LIST_Y=212,CARD=94,MIN_W=660,MIN_H=420;
-static int W=760,H=660;   // размер клиентской области в логических пикселях
+static const int LIST_Y=256,CARD=94,MIN_W=660,MIN_H=420;
+static int W=760,H=700;   // размер клиентской области в логических пикселях
 
-static HWND win,sel; static RECT area; static bool full=false;
+static HWND win,sel; static RECT area; static bool full=false, running=true; static int tab=0;   // 0 — фиолетовые, 1 — золотые
 static std::vector<Sig> sigs; static std::vector<uint32_t> last; static std::wstring ini;
 static Bitmap* thumb[N];
+static std::vector<int> cur(N,0);          // что видно на последнем снимке
+static std::vector<ULONGLONG> seen(N,0);   // когда предмет видели в последний раз
 static std::vector<int> have(N,0); static int found=0,unknownCells=0,scroll=0,hover=0;
 static bool scanned=false,updating=false,pending=false;
 static ULONGLONG nextScan,nextUpd; static std::wstring updText=L"Обновления проверены при запуске";
@@ -59,14 +63,37 @@ static Img grab(){
     return m;
 }
 static void redraw(){ InvalidateRect(win,nullptr,FALSE); }
+// Память: пропавший из кадра предмет помнится ещё 5 минут, затем удаляется.
+static void remember(){
+    ULONGLONG now=GetTickCount64(); bool changed=false; int total=0;
+    for(int i=0;i<N;i++){
+        int v=have[i];
+        if(cur[i]){v=cur[i];seen[i]=now;} else if(v&&now-seen[i]>=MEM_MS) v=0;
+        if(v!=have[i]){have[i]=v;changed=true;}
+        total+=v;
+    }
+    found=total; if(changed) redraw();
+}
+static void forget(){ cur.assign(N,0); have.assign(N,0); last.clear(); found=0; unknownCells=0; }
 static void scan(bool force){
-    nextScan=GetTickCount64()+SCAN_MS; redraw();
-    Img m=grab(); if(!force&&m.p==last) return; last=m.p;
-    have.assign(N,0); found=0; unknownCells=0; scanned=true;
-    for(const Cell& c:cells(m)){ float sc; int i=best(cellSig(m,c),sigs,sc); if(i>=0){have[i]++;found++;} else unknownCells++; }
-    redraw();
+    nextScan=GetTickCount64()+SCAN_MS;
+    Img m=grab();
+    if(force||m.p!=last){
+        last=m.p; cur.assign(N,0); unknownCells=0; scanned=true;
+        RECT r=area; if(full||IsRectEmpty(&r)) r={0,0,0,0};   // левый верхний угол снимка
+        for(const Cell& c:cells(m)){
+            POINT p={r.left+c.x+c.w/2,r.top+c.y+c.h/2};
+            if(GetAncestor(WindowFromPoint(p),GA_ROOT)==win) continue;   // иконки в окне самой программы не считаем
+            float sc; int i=best(cellSig(m,c),sigs,sc); if(i>=0){cur[i]+=cellCount(m,c);} else unknownCells++; }
+        redraw();
+    }
+    remember();
 }
 
+static void setRunning(bool on){
+    if(running==on) return;
+    running=on; if(on) scan(true); redraw();
+}
 static void showWindow(){ ShowWindow(win,IsIconic(win)?SW_RESTORE:SW_SHOW); SetForegroundWindow(win); }
 static void addTray(){
     nid={}; nid.cbSize=sizeof(nid); nid.hWnd=win; nid.uID=1; nid.uFlags=NIF_MESSAGE|NIF_ICON|NIF_TIP;
@@ -76,15 +103,15 @@ static void addTray(){
 }
 static void trayMenu(){
     HMENU m=CreatePopupMenu(); POINT p; GetCursorPos(&p);
-    AppendMenuW(m,MF_STRING,1,L"Открыть"); AppendMenuW(m,MF_STRING,2,L"Сканировать (F6)");
+    AppendMenuW(m,MF_STRING,1,L"Открыть"); AppendMenuW(m,MF_STRING,2,running?L"Стоп":L"Старт");
     AppendMenuW(m,MF_SEPARATOR,0,nullptr); AppendMenuW(m,MF_STRING,3,L"Выход");
     SetForegroundWindow(win);
     int id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,win,nullptr); DestroyMenu(m);
-    if(id==1) showWindow(); if(id==2) scan(true); if(id==3) DestroyWindow(win);
+    if(id==1) showWindow(); if(id==2) setRunning(!running); if(id==3) DestroyWindow(win);
 }
 static int got(int c,int& need){ int g=0; need=0; for(int k=0;k<COLS[c].n;k++){g+=min(have[COLS[c].item[k]],COLS[c].qty[k]); need+=COLS[c].qty[k];} return g; }
 static std::vector<int> visibleCols(){
-    std::vector<int> v; for(int i=0;i<NC;i++){int n; if(got(i,n)) v.push_back(i);}
+    std::vector<int> v; for(int i=0;i<NC;i++){int n; got(i,n); if(COLS[i].gold==tab) v.push_back(i);}
     std::stable_sort(v.begin(),v.end(),[](int a,int b){int na,nb,ga=got(a,na),gb=got(b,nb); return ga*nb>gb*na;});
     return v;
 }
@@ -103,9 +130,9 @@ static void text(Graphics& g,const std::wstring& s,RectF r,float size,Color c,bo
     g.DrawString(s.c_str(),-1,&f,r,&sf,&b);
 }
 static const Color BG(255,15,17,23),PANEL(255,24,27,36),LINE(255,40,45,60),TXT(255,232,234,242),MUTED(255,134,141,165),
-    ACC(255,108,99,255),ACC2(255,132,124,255),GOLD(255,233,184,72),PURPLE(255,170,110,245),GREEN(255,72,208,140),GRAY(255,32,36,47);
+    ACC(255,108,99,255),ACC2(255,132,124,255),GOLD(255,233,184,72),PURPLE(255,170,110,245),GREEN(255,72,208,140),RED(255,242,96,110),GRAY(255,32,36,47);
 
-static const RectF B_AREA(16,76,176,42),B_SCAN(202,76,164,42);
+static const RectF B_AREA(16,76,176,42),B_START(202,76,120,42),B_STOP(330,76,120,42),B_TAB0(16,210,180,34),B_TAB1(204,210,180,34);
 static void paint(Graphics& g){
     g.Clear(BG); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
     g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
@@ -115,11 +142,12 @@ static void paint(Graphics& g){
     for(int ci:v){
         const Col& c=COLS[ci]; int need,gt=got(ci,need); bool done=gt==need; Color tier=c.gold?GOLD:PURPLE;
         box(g,RectF(16,y,W-32,CARD-10),12,PANEL,done?GREEN:LINE);
-        box(g,RectF(28,y+10,66,18),9,Color(40,tier.GetR(),tier.GetG(),tier.GetB()));
-        text(g,c.gold?L"ЗОЛОТО":L"ФИОЛЕТ",RectF(28,y+10,66,18),10,tier,true,1);
-        float bar=W-260.f, chip=(W-56-12)/3.f;
-        box(g,RectF(106,y+17,bar,5),2.5f,GRAY);
-        box(g,RectF(106,y+17,max(5.f,bar*gt/need),5),2.5f,done?GREEN:tier);
+        box(g,RectF(28,y+10,88,18),9,Color(40,tier.GetR(),tier.GetG(),tier.GetB()));
+        text(g,c.gold?L"ЗОЛОТАЯ":L"ФИОЛЕТОВАЯ",RectF(28,y+10,88,18),10,tier,true,1);
+        float bar=W-368.f, chip=(W-56-12)/3.f;
+        text(g,c.gold?L"$500 000":L"$150 000",RectF(126,y+9,86,20),12,tier,true);
+        box(g,RectF(214,y+17,bar,5),2.5f,GRAY);
+        if(gt) box(g,RectF(214,y+17,max(5.f,bar*gt/need),5),2.5f,done?GREEN:tier);
         text(g,done?L"✔ Готово":std::to_wstring(gt)+L" из "+std::to_wstring(need),RectF(W-144.f,y+9,116,20),12,done?GREEN:TXT,true,2);
         for(int k=0;k<c.n;k++){
             float x=28+k*(chip+6); int it=c.item[k],h=min(have[it],c.qty[k]); bool ok=h==c.qty[k];
@@ -132,27 +160,23 @@ static void paint(Graphics& g){
         y+=CARD;
     }
     if(v.empty()) text(g,scanned?L"Предметы из коллекций не найдены.\nОткрой инвентарь и проверь область."
-        :L"Выбери область инвентаря.\nДальше сканирование идёт само раз в 5 секунд.",RectF(16,LIST_Y,W-32,200),15,MUTED,false,1);
+        :L"Выбери область инвентаря.\nДальше сканирование идёт само раз в 5 секунд, пока нажат «Старт».",RectF(16,LIST_Y,W-32,200),15,MUTED,false,1);
 
     SolidBrush bg(BG); g.FillRectangle(&bg,0,0,W,LIST_Y);   // шапка поверх прокрутки
     g.DrawImage(logo,RectF(16,16,44,44));
-    text(g,L"Сканер коллекций",RectF(70,14,320,30),22,TXT,true);
     std::string ver=APP_VERSION;
-    text(g,L"v"+std::wstring(ver.begin(),ver.end())+(IsRectEmpty(&area)?L"  •  весь экран":L"  •  область выбрана"),RectF(70,42,340,20),12,MUTED);
+    text(g,L"v"+std::wstring(ver.begin(),ver.end()),RectF(70,28,340,20),12,MUTED);
     text(g,updText,RectF(W-380.f,16,364,28),12,MUTED,false,2);
     box(g,B_AREA,10,hover==1?ACC2:ACC); text(g,L"Выбрать область",B_AREA,14,Color(255,255,255,255),true,1);
-    box(g,B_SCAN,10,PANEL,hover==2?ACC:LINE); text(g,L"Сканировать  F6",B_SCAN,14,TXT,true,1);
+    box(g,B_START,10,running?GREEN:PANEL,hover==2?ACC:running?GREEN:LINE); text(g,L"▶  Старт",B_START,14,running?BG:TXT,true,1);
+    box(g,B_TAB0,9,tab==0?ACC:PANEL,hover==4?ACC2:LINE); text(g,L"Фиолетовые",B_TAB0,13,TXT,true,1);
+    box(g,B_TAB1,9,tab==1?ACC:PANEL,hover==5?ACC2:LINE); text(g,L"Золотые",B_TAB1,13,TXT,true,1);
+    box(g,B_STOP,10,running?PANEL:RED,hover==3?ACC:running?LINE:RED); text(g,L"■  Стоп",B_STOP,14,running?TXT:BG,true,1);
     int ready=0; for(int i=0;i<NC;i++){int n; if(got(i,n)==n) ready++;}
-    wchar_t at[16];
-    { ULONGLONG now=GetTickCount64(),left=nextScan>now?nextScan-now:0; FILETIME ft; GetSystemTimeAsFileTime(&ft);
-        ULARGE_INTEGER u; u.LowPart=ft.dwLowDateTime; u.HighPart=ft.dwHighDateTime; u.QuadPart+=left*10000;
-        ft.dwLowDateTime=u.LowPart; ft.dwHighDateTime=u.HighPart; FILETIME lf; SYSTEMTIME t;
-        FileTimeToLocalFileTime(&ft,&lf); FileTimeToSystemTime(&lf,&t); swprintf(at,16,L"%02d:%02d:%02d",t.wHour,t.wMinute,t.wSecond); }
-    std::wstring val[4]={std::to_wstring(found),std::to_wstring(unknownCells),std::to_wstring(ready),
-        at};
-    const wchar_t* cap[4]={L"Найдено предметов",L"Не распознано",L"Готовых коллекций",L"Следующий скан"};
-    float tile=(W-32-24)/4.f;
-    for(int i=0;i<4;i++){ float x=16+i*(tile+8); box(g,RectF(x,132,tile,66),12,PANEL,LINE);
+    std::wstring val[3]={std::to_wstring(found),std::to_wstring(unknownCells),std::to_wstring(ready)};
+    const wchar_t* cap[3]={L"Найдено предметов",L"Не распознано",L"Готовых коллекций"};
+    float tile=(W-32-16)/3.f;
+    for(int i=0;i<3;i++){ float x=16+i*(tile+8); box(g,RectF(x,132,tile,66),12,PANEL,LINE);
         text(g,val[i],RectF(x+12,136,tile-16,34),22,i==2&&ready?GREEN:TXT,true);
         text(g,cap[i],RectF(x+12,170,tile-16,20),11,MUTED); }
 }
@@ -166,10 +190,10 @@ static void checkUpdate(){
     if(t) CloseHandle(t); else updating=false;
 }
 static void relaunch(){
-    pending=false; UnregisterHotKey(win,1);
-    std::wstring cmd=L"\""+update::exePath()+L"\" --updated"+(IsWindowVisible(win)?L"":L" --tray");
+    pending=false; 
+    std::wstring cmd=L"\""+update::exePath()+L"\" --updated"+(IsWindowVisible(win)?L"":L" --tray")+(running?L"":L" --stopped");
     if(update::restart(cmd)) DestroyWindow(win);
-    else { RegisterHotKey(win,1,0,VK_F6); updText=L"Обновлено — перезапусти программу"; redraw(); }
+    else { updText=L"Обновлено — перезапусти программу"; redraw(); }
 }
 static POINT a,b; static bool drag;
 static LRESULT CALLBACK selProc(HWND h,UINT m,WPARAM w,LPARAM l){
@@ -178,15 +202,15 @@ static LRESULT CALLBACK selProc(HWND h,UINT m,WPARAM w,LPARAM l){
     if(m==WM_LBUTTONUP&&drag){drag=false;ReleaseCapture();b=p;
         RECT r={min(a.x,b.x),min(a.y,b.y),max(a.x,b.x),max(a.y,b.y)};
         bool ok=r.right-r.left>40&&r.bottom-r.top>40;
-        if(ok){area=r;if(FILE*f=_wfopen(ini.c_str(),L"w")){fprintf(f,"%ld %ld %ld %ld",r.left,r.top,r.right,r.bottom);fclose(f);}}
-        DestroyWindow(h); if(ok){PostMessageW(win,WM_HOTKEY,1,0);} redraw(); return 0;}
+        if(ok){forget();area=r;if(FILE*f=_wfopen(ini.c_str(),L"w")){fprintf(f,"%ld %ld %ld %ld",r.left,r.top,r.right,r.bottom);fclose(f);}}
+        DestroyWindow(h); if(ok){if(running) scan(true);} redraw(); return 0;}
     if(m==WM_KEYDOWN&&w==VK_ESCAPE) DestroyWindow(h);
     if(m==WM_DESTROY) sel=nullptr;
     return DefWindowProcW(h,m,w,l);
 }
 static int hit(LPARAM l){
     PointF p(GET_X_LPARAM(l)/ui,GET_Y_LPARAM(l)/ui);
-    return B_AREA.Contains(p)?1:B_SCAN.Contains(p)?2:0;
+    return B_AREA.Contains(p)?1:B_START.Contains(p)?2:B_STOP.Contains(p)?3:B_TAB0.Contains(p)?4:B_TAB1.Contains(p)?5:0;
 }
 static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
     if(taskbarMsg&&m==taskbarMsg){ addTray(); return 0; }   // проводник перезапустился
@@ -217,11 +241,13 @@ static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
     case WM_LBUTTONUP: switch(hit(l)){
         case 1: sel=CreateWindowExW(WS_EX_TOPMOST|WS_EX_LAYERED,L"sel",L"",WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),h,0,0,0);
             SetLayeredWindowAttributes(sel,0,90,LWA_ALPHA);ShowWindow(sel,SW_SHOW);SetForegroundWindow(sel); break;
-        case 2: scan(true); break;
+        case 2: setRunning(true); break;
+        case 3: setRunning(false); break;
+        case 4: tab=0; scroll=0; break;
+        case 5: tab=1; scroll=0; break;
         } redraw(); return 0;
-    case WM_HOTKEY: scan(true); return 0;
     case WM_TIMER:
-        if(!sel&&GetTickCount64()>=nextScan) scan(false);   // без области — весь экран
+        if(running&&!sel&&GetTickCount64()>=nextScan) scan(false);   // без области — весь экран
         if(GetTickCount64()>=nextUpd) checkUpdate();
         if(pending&&!sel) relaunch();
         return 0;
@@ -250,9 +276,8 @@ int WINAPI wWinMain(HINSTANCE in,HINSTANCE,PWSTR args,int){
     DWORD st=WS_OVERLAPPEDWINDOW; RECT r={0,0,LONG(W*ui),LONG(H*ui)}; AdjustWindowRect(&r,st,FALSE);
     win=CreateWindowW(L"rrs",L"Сканер коллекций",st,100,40,r.right-r.left,r.bottom-r.top,0,0,in,0);
     BOOL dark=TRUE; DwmSetWindowAttribute(win,20,&dark,sizeof(dark));
-    SetWindowDisplayAffinity(win,0x11);   // окно не попадает в захват и не распознаёт само себя
     nextScan=GetTickCount64()+2000; nextUpd=GetTickCount64()+UPD_MS;
-    RegisterHotKey(win,1,0,VK_F6); SetTimer(win,1,1000,0);
+    running=!wcsstr(args,L"--stopped"); SetTimer(win,1,1000,0);
     taskbarMsg=RegisterWindowMessageW(L"TaskbarCreated"); addTray();
     if(!wcsstr(args,L"--tray")) ShowWindow(win,SW_SHOW);
     MSG m; while(GetMessageW(&m,0,0,0)>0){TranslateMessage(&m);DispatchMessageW(&m);} return 0;
