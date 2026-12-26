@@ -17,7 +17,7 @@ using namespace Gdiplus;
 static const int N=sizeof(ITEMS)/sizeof(*ITEMS), NC=sizeof(COLS)/sizeof(*COLS);
 static const ULONGLONG MEM_MS=5*60*1000;
 static const ULONGLONG SCAN_MS=5*1000, UPD_MS=20*60*1000;
-static const int LIST_Y=256,CARD=94,MIN_W=660,MIN_H=420;
+static const int LIST_Y=256,CARD=94,MIN_W=720,MIN_H=420;
 static int W=760,H=700;   // размер клиентской области в логических пикселях
 
 static HWND win,sel; static RECT area; static bool full=false, running=true; static int tab=0;   // 0 — фиолетовые, 1 — золотые
@@ -90,6 +90,20 @@ static void scan(bool force){
     remember();
 }
 
+// Автозапуск: запись в HKCU\...\Run, права администратора не нужны.
+static const wchar_t* RUN_KEY=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const wchar_t* RUN_NAME=L"CollectionScanner";
+static bool autostart=false;
+static bool autostartOn(){ return RegGetValueW(HKEY_CURRENT_USER,RUN_KEY,RUN_NAME,RRF_RT_REG_SZ,nullptr,nullptr,nullptr)==ERROR_SUCCESS; }
+static void setAutostart(bool on){
+    HKEY k; if(RegOpenKeyExW(HKEY_CURRENT_USER,RUN_KEY,0,KEY_SET_VALUE,&k)==ERROR_SUCCESS){
+        if(on){ std::wstring v=L"\""+update::exePath()+L"\" --tray";
+            RegSetValueExW(k,RUN_NAME,0,REG_SZ,(const BYTE*)v.c_str(),DWORD((v.size()+1)*sizeof(wchar_t))); }
+        else RegDeleteValueW(k,RUN_NAME);
+        RegCloseKey(k);
+    }
+    autostart=autostartOn();
+}
 static void setRunning(bool on){
     if(running==on) return;
     running=on; if(on) scan(true); redraw();
@@ -104,10 +118,11 @@ static void addTray(){
 static void trayMenu(){
     HMENU m=CreatePopupMenu(); POINT p; GetCursorPos(&p);
     AppendMenuW(m,MF_STRING,1,L"Открыть"); AppendMenuW(m,MF_STRING,2,running?L"Стоп":L"Старт");
+    AppendMenuW(m,MF_STRING|(autostart?MF_CHECKED:0),4,L"Запускать при включении ПК");
     AppendMenuW(m,MF_SEPARATOR,0,nullptr); AppendMenuW(m,MF_STRING,3,L"Выход");
     SetForegroundWindow(win);
     int id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,win,nullptr); DestroyMenu(m);
-    if(id==1) showWindow(); if(id==2) setRunning(!running); if(id==3) DestroyWindow(win);
+    if(id==1) showWindow(); if(id==2) setRunning(!running); if(id==3) DestroyWindow(win); if(id==4){ setAutostart(!autostart); redraw(); }
 }
 static int got(int c,int& need){ int g=0; need=0; for(int k=0;k<COLS[c].n;k++){g+=min(have[COLS[c].item[k]],COLS[c].qty[k]); need+=COLS[c].qty[k];} return g; }
 static std::vector<int> visibleCols(){
@@ -132,7 +147,7 @@ static void text(Graphics& g,const std::wstring& s,RectF r,float size,Color c,bo
 static const Color BG(255,15,17,23),PANEL(255,24,27,36),LINE(255,40,45,60),TXT(255,232,234,242),MUTED(255,134,141,165),
     ACC(255,108,99,255),ACC2(255,132,124,255),GOLD(255,233,184,72),PURPLE(255,170,110,245),GREEN(255,72,208,140),RED(255,242,96,110),GRAY(255,32,36,47);
 
-static const RectF B_AREA(16,76,176,42),B_START(202,76,120,42),B_STOP(330,76,120,42),B_TAB0(16,210,180,34),B_TAB1(204,210,180,34);
+static const RectF B_AREA(16,76,176,42),B_START(202,76,120,42),B_STOP(330,76,120,42),B_AUTO(464,76,230,42),B_TAB0(16,210,180,34),B_TAB1(204,210,180,34);
 static void paint(Graphics& g){
     g.Clear(BG); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
     g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
@@ -169,6 +184,9 @@ static void paint(Graphics& g){
     text(g,updText,RectF(W-380.f,16,364,28),12,MUTED,false,2);
     box(g,B_AREA,10,hover==1?ACC2:ACC); text(g,L"Выбрать область",B_AREA,14,Color(255,255,255,255),true,1);
     box(g,B_START,10,running?GREEN:PANEL,hover==2?ACC:running?GREEN:LINE); text(g,L"▶  Старт",B_START,14,running?BG:TXT,true,1);
+    box(g,RectF(B_AUTO.X,88,18,18),4,autostart?ACC:PANEL,hover==6||autostart?ACC:MUTED);
+    if(autostart) text(g,L"✔",RectF(B_AUTO.X,87,18,20),12,TXT,true,1);
+    text(g,L"Запускать при включении ПК",RectF(B_AUTO.X+26,76,210,42),13,TXT);
     box(g,B_TAB0,9,tab==0?ACC:PANEL,hover==4?ACC2:LINE); text(g,L"Фиолетовые",B_TAB0,13,TXT,true,1);
     box(g,B_TAB1,9,tab==1?ACC:PANEL,hover==5?ACC2:LINE); text(g,L"Золотые",B_TAB1,13,TXT,true,1);
     box(g,B_STOP,10,running?PANEL:RED,hover==3?ACC:running?LINE:RED); text(g,L"■  Стоп",B_STOP,14,running?TXT:BG,true,1);
@@ -210,7 +228,7 @@ static LRESULT CALLBACK selProc(HWND h,UINT m,WPARAM w,LPARAM l){
 }
 static int hit(LPARAM l){
     PointF p(GET_X_LPARAM(l)/ui,GET_Y_LPARAM(l)/ui);
-    return B_AREA.Contains(p)?1:B_START.Contains(p)?2:B_STOP.Contains(p)?3:B_TAB0.Contains(p)?4:B_TAB1.Contains(p)?5:0;
+    return B_AREA.Contains(p)?1:B_START.Contains(p)?2:B_STOP.Contains(p)?3:B_TAB0.Contains(p)?4:B_TAB1.Contains(p)?5:B_AUTO.Contains(p)?6:0;
 }
 static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
     if(taskbarMsg&&m==taskbarMsg){ addTray(); return 0; }   // проводник перезапустился
@@ -243,6 +261,7 @@ static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
             SetLayeredWindowAttributes(sel,0,90,LWA_ALPHA);ShowWindow(sel,SW_SHOW);SetForegroundWindow(sel); break;
         case 2: setRunning(true); break;
         case 3: setRunning(false); break;
+        case 6: setAutostart(!autostart); break;
         case 4: tab=0; scroll=0; break;
         case 5: tab=1; scroll=0; break;
         } redraw(); return 0;
@@ -267,6 +286,7 @@ int WINAPI wWinMain(HINSTANCE in,HINSTANCE,PWSTR args,int){
     if(update::apply()&&update::restart(GetCommandLineW())) return 0;
     ULONG_PTR tok; GdiplusStartupInput gi; GdiplusStartup(&tok,&gi,nullptr);
     loadIcons(); loadLogo();
+    if(autostartOn()) setAutostart(true);   // обновить путь, если exe переместили
     ini=update::exePath()+L".area";
     if(FILE*f=_wfopen(ini.c_str(),L"r")){ if(fscanf(f,"%ld %ld %ld %ld",&area.left,&area.top,&area.right,&area.bottom)!=4) area={}; fclose(f);}
     HDC dc=GetDC(nullptr); ui=GetDeviceCaps(dc,LOGPIXELSX)/96.f; ReleaseDC(nullptr,dc);
