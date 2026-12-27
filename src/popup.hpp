@@ -7,12 +7,12 @@ static std::vector<ULONGLONG> popped(NC,0);  // когда коллекцию п
 static HWND pop;
 
 static void popSave(){ if(FILE*f=_wfopen(popIni.c_str(),L"w")){
-    fprintf(f,"%ld %ld %ld %ld %d %d %d 2",popArea.left,popArea.top,popArea.right,popArea.bottom,popEvery,popSec,popOn?1:0); fclose(f);} }
+    fprintf(f,"%ld %ld %ld %ld %d %d %d 2 %d",popArea.left,popArea.top,popArea.right,popArea.bottom,popEvery,popSec,popOn?1:0,memMin); fclose(f);} }
 static void popLoad(){
     popIni=update::exePath()+L".popup";
-    if(FILE*f=_wfopen(popIni.c_str(),L"r")){ RECT r={}; int m=300,s=3,on=1,fmt=0;
-        int n=fscanf(f,"%ld %ld %ld %ld %d %d %d %d",&r.left,&r.top,&r.right,&r.bottom,&m,&s,&on,&fmt); fclose(f);
-        if(n>=4) popArea=r; if(n>=8&&m>0) popEvery=m; if(n>=6&&s>0&&s<=60) popSec=s; if(n>=7) popOn=on!=0; if(n<8) popSave(); }   // старый файл: там были минуты
+    if(FILE*f=_wfopen(popIni.c_str(),L"r")){ RECT r={}; int m=300,s=3,on=1,fmt=0,mem=5;
+        int n=fscanf(f,"%ld %ld %ld %ld %d %d %d %d %d",&r.left,&r.top,&r.right,&r.bottom,&m,&s,&on,&fmt,&mem); fclose(f);
+        if(n>=4) popArea=r; if(n>=9&&mem>=1&&mem<=60) memMin=mem; if(n>=8&&m>0) popEvery=m; if(n>=6&&s>0&&s<=60) popSec=s; if(n>=7) popOn=on!=0; if(n<8) popSave(); }   // старый файл: там были минуты
     else popSave();
 }
 static LRESULT CALLBACK popProc(HWND h,UINT m,WPARAM w,LPARAM l){

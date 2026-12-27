@@ -11,13 +11,14 @@ using std::min; using std::max;
 #include "data.h"
 #include "match.h"
 #include "count.h"
+#include "alloc.h"
 #include "update.hpp"
 using namespace Gdiplus;
 
 static const int N=sizeof(ITEMS)/sizeof(*ITEMS), NC=sizeof(COLS)/sizeof(*COLS);
-static const ULONGLONG MEM_MS=5*60*1000;
+static int memMin=5;   // сколько помнить пропавший из кадра предмет
 static const ULONGLONG SCAN_MS=5*1000, UPD_MS=20*60*1000;
-static const int LIST_Y=256,CARD=94,MIN_W=720,MIN_H=420;
+static const int LIST_Y=256,CARD=94,MIN_W=720,MIN_H=460;
 static int W=760,H=700;   // размер клиентской области в логических пикселях
 
 static HWND win,sel; static bool running=true; static int tab=0;   // 0 — фиолетовые, 1 — золотые
@@ -78,7 +79,7 @@ static void remember(){
     ULONGLONG now=GetTickCount64(); bool changed=false; int total=0;
     for(int i=0;i<N;i++){
         int v=have[i];
-        if(cur[i]){v=cur[i];seen[i]=now;} else if(v&&now-seen[i]>=MEM_MS) v=0;
+        if(cur[i]){v=cur[i];seen[i]=now;} else if(v&&now-seen[i]>=ULONGLONG(memMin)*60000) v=0;
         if(v!=have[i]){have[i]=v;changed=true;}
         total+=v;
     }
@@ -139,7 +140,7 @@ static void trayMenu(){
     if(id==5){ popOn=!popOn; popSave(); if(!popOn&&pop) DestroyWindow(pop); }
     if(id==6) popPreview();
 }
-static int got(int c,int& need){ int g=0; need=0; for(int k=0;k<COLS[c].n;k++){g+=min(have[COLS[c].item[k]],COLS[c].qty[k]); need+=COLS[c].qty[k];} return g; }
+static int got(int c,int& need){ need=0; for(int k=0;k<COLS[c].n;k++) need+=COLS[c].qty[k]; return allocate(have).got[c]; }
 static std::vector<int> visibleCols(){
     std::vector<int> v; for(int i=0;i<NC;i++){int n; got(i,n); if(COLS[i].gold==tab) v.push_back(i);}
     std::stable_sort(v.begin(),v.end(),[](int a,int b){int na,nb,ga=got(a,na),gb=got(b,nb); return ga*nb>gb*na;});
@@ -160,11 +161,12 @@ static void text(Graphics& g,const std::wstring& s,RectF r,float size,Color c,bo
     g.DrawString(s.c_str(),-1,&f,r,&sf,&b);
 }
 static const Color BG(255,15,17,23),PANEL(255,24,27,36),LINE(255,40,45,60),TXT(255,232,234,242),MUTED(255,134,141,165),
-    ACC(255,108,99,255),ACC2(255,132,124,255),GOLD(255,233,184,72),PURPLE(255,170,110,245),GREEN(255,72,208,140),RED(255,242,96,110),GRAY(255,32,36,47);
+    ACC(255,108,99,255),ACC2(255,132,124,255),GOLD(255,233,184,72),PURPLE(255,170,110,245),GREEN(255,72,208,140),RED(255,242,96,110),GRAY(255,32,36,47),ORANGE(255,255,150,60);
 
 static const RectF B_START(16,76,120,42),B_STOP(144,76,120,42),B_TAB0(16,210,180,34),B_TAB1(204,210,180,34),B_GEAR(272,76,42,42),
     C_ON(32,190,420,32),B_EM(300,236,36,34),B_EP(440,236,36,34),B_DM(300,280,36,34),B_DP(440,280,36,34),
-    B_POP(32,336,176,42),B_TEST(220,336,176,42);
+    B_MM(300,324,36,34),B_MP(440,324,36,34),
+    B_POP(32,380,176,42),B_TEST(220,380,176,42),B_CLR(408,380,176,42);
 static bool settings=false;
 static void gear(Graphics& g,float cx,float cy,Color c,Color hole){
     SolidBrush b(c),h(hole);
@@ -172,7 +174,7 @@ static void gear(Graphics& g,float cx,float cy,Color c,Color hole){
     g.FillEllipse(&b,cx-8,cy-8,16.f,16.f); g.FillEllipse(&h,cx-3.5f,cy-3.5f,7.f,7.f);
 }
 static void paintSettings(Graphics& g){
-    box(g,RectF(16,132,W-32,268),12,PANEL,LINE);
+    box(g,RectF(16,132,W-32,306),12,PANEL,LINE);
     text(g,L"Настройки показа",RectF(32,146,300,30),16,TXT,true);
     box(g,RectF(32,197,18,18),4,popOn?ACC:GRAY,popOn||hover==9?ACC:MUTED);
     if(popOn) text(g,L"✔",RectF(32,196,18,20),12,TXT,true,1);
@@ -181,8 +183,11 @@ static void paintSettings(Graphics& g){
     text(g,L"Длительность показа",RectF(32,280,250,34),13,TXT);
     text(g,std::to_wstring(popEvery)+L" сек",RectF(336,236,104,34),14,TXT,true,1);
     text(g,std::to_wstring(popSec)+L" сек",RectF(336,280,104,34),14,TXT,true,1);
-    const RectF* r[4]={&B_EM,&B_EP,&B_DM,&B_DP};
-    for(int i=0;i<4;i++){ box(g,*r[i],8,GRAY,hover==10+i?ACC2:LINE); text(g,i%2?L"+":L"−",*r[i],18,TXT,true,1); }
+    text(g,L"Помнить предметы",RectF(32,324,250,34),13,TXT);
+    text(g,std::to_wstring(memMin)+L" мин",RectF(336,324,104,34),14,TXT,true,1);
+    box(g,B_CLR,10,GRAY,hover==18?ACC2:LINE); text(g,L"Очистить память",B_CLR,13,TXT,true,1);
+    const RectF* r[6]={&B_EM,&B_EP,&B_DM,&B_DP,&B_MM,&B_MP}; const int id[6]={10,11,12,13,16,17};
+    for(int i=0;i<6;i++){ box(g,*r[i],8,GRAY,hover==id[i]?ACC2:LINE); text(g,i%2?L"+":L"−",*r[i],18,TXT,true,1); }
     box(g,B_POP,10,GRAY,hover==7?ACC2:LINE); text(g,L"Место показа",B_POP,13,TXT,true,1);
     box(g,B_TEST,10,GRAY,hover==8?ACC2:LINE); text(g,L"Проверить показ",B_TEST,13,TXT,true,1);
 }
@@ -190,21 +195,21 @@ static void paint(Graphics& g){
     g.Clear(BG); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
     g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
 
-    std::vector<int> v; if(!settings) v=visibleCols();
+    Alloc al=allocate(have); std::vector<int> v; if(!settings) v=visibleCols();
     int y=LIST_Y-scroll;
     for(int ci:v){
         const Col& c=COLS[ci]; int need,gt=got(ci,need); bool done=gt==need; Color tier=c.gold?GOLD:PURPLE;
-        box(g,RectF(16,y,W-32,CARD-10),12,PANEL,done?GREEN:LINE);
+        box(g,RectF(16,y,W-32,CARD-10),12,PANEL,done?GREEN:need-gt==1?ORANGE:LINE);
         box(g,RectF(28,y+10,88,18),9,Color(40,tier.GetR(),tier.GetG(),tier.GetB()));
         text(g,c.gold?L"ЗОЛОТАЯ":L"ФИОЛЕТОВАЯ",RectF(28,y+10,88,18),10,tier,true,1);
         float bar=W-368.f, chip=(W-56-12)/3.f;
         text(g,c.gold?L"$500 000":L"$150 000",RectF(126,y+9,86,20),12,tier,true);
         box(g,RectF(214,y+17,bar,5),2.5f,GRAY);
         if(gt) box(g,RectF(214,y+17,max(5.f,bar*gt/need),5),2.5f,done?GREEN:tier);
-        text(g,done?L"✔ Готово":std::to_wstring(gt)+L" из "+std::to_wstring(need),RectF(W-144.f,y+9,116,20),12,done?GREEN:TXT,true,2);
+        text(g,done?L"✔ Готово":need-gt==1?L"Остался 1":std::to_wstring(gt)+L" из "+std::to_wstring(need),RectF(W-144.f,y+9,116,20),12,done?GREEN:need-gt==1?ORANGE:TXT,true,2);
         for(int k=0;k<c.n;k++){
-            float x=28+k*(chip+6); int it=c.item[k],h=min(have[it],c.qty[k]); bool ok=h==c.qty[k];
-            box(g,RectF(x,y+36,chip,40),8,GRAY);
+            float x=28+k*(chip+6); int it=c.item[k],h=al.h[ci][k]; bool ok=h==c.qty[k]; bool miss=!done&&need-gt==1&&!ok;
+            box(g,RectF(x,y+36,chip,40),8,GRAY,miss?ORANGE:Color(0,0,0,0));
             ImageAttributes at; ColorMatrix cm={{{1,0,0,0,0},{0,1,0,0,0},{0,0,1,0,0},{0,0,0,h?1.f:.28f,0},{0,0,0,0,1}}}; at.SetColorMatrix(&cm);
             g.DrawImage(thumb[it],RectF(x+4,y+40,32,32),0,0,64,64,UnitPixel,&at);
             text(g,ITEMS[it],RectF(x+40,y+36,chip-82,40),11,h?TXT:MUTED);
@@ -268,7 +273,7 @@ static int hit(LPARAM l){
     if(B_STOP.Contains(p)) return 3;
     if(B_GEAR.Contains(p)) return 15;
     if(!settings) return B_TAB0.Contains(p)?4:B_TAB1.Contains(p)?5:0;
-    return B_POP.Contains(p)?7:B_TEST.Contains(p)?8:C_ON.Contains(p)?9:B_EM.Contains(p)?10:B_EP.Contains(p)?11:B_DM.Contains(p)?12:B_DP.Contains(p)?13:0;
+    return B_POP.Contains(p)?7:B_TEST.Contains(p)?8:C_ON.Contains(p)?9:B_EM.Contains(p)?10:B_EP.Contains(p)?11:B_DM.Contains(p)?12:B_DP.Contains(p)?13:B_MM.Contains(p)?16:B_MP.Contains(p)?17:B_CLR.Contains(p)?18:0;
 }
 static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
     if(taskbarMsg&&m==taskbarMsg){ addTray(); return 0; }   // проводник перезапустился
@@ -306,6 +311,9 @@ static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
         case 11: popEvery=min(36000,popEvery+30); popSave(); break;
         case 12: popSec=max(1,popSec-1); popSave(); break;
         case 13: popSec=min(30,popSec+1); popSave(); break;
+        case 16: memMin=max(1,memMin-1); popSave(); break;
+        case 17: memMin=min(60,memMin+1); popSave(); break;
+        case 18: forget(); break;
         case 2: setRunning(true); break;
         case 3: setRunning(false); break;
         case 4: tab=0; scroll=0; break;
