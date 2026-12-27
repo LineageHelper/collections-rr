@@ -20,7 +20,7 @@ static const ULONGLONG SCAN_MS=5*1000, UPD_MS=20*60*1000;
 static const int LIST_Y=256,CARD=94,MIN_W=720,MIN_H=420;
 static int W=760,H=700;   // размер клиентской области в логических пикселях
 
-static HWND win,sel; static RECT area; static bool full=false, running=true; static int tab=0;   // 0 — фиолетовые, 1 — золотые
+static HWND win,sel; static bool running=true; static int tab=0;   // 0 — фиолетовые, 1 — золотые
 static std::vector<Sig> sigs; static std::vector<uint32_t> last; static std::wstring ini;
 static Bitmap* thumb[N];
 static std::vector<int> cur(N,0);          // что видно на последнем снимке
@@ -38,6 +38,16 @@ static void loadLogo(){
     memcpy(GlobalLock(g),LockResource(LoadResource(nullptr,r)),SizeofResource(nullptr,r)); GlobalUnlock(g);
     IStream* st; CreateStreamOnHGlobal(g,TRUE,&st); logo=new Bitmap(st);   // поток живёт вместе с картинкой
 }
+#include "popup.hpp"
+static Bitmap* resImage(int id){
+    HRSRC r=FindResourceW(nullptr,MAKEINTRESOURCEW(id),RT_RCDATA);
+    HGLOBAL g=GlobalAlloc(GMEM_MOVEABLE,SizeofResource(nullptr,r));
+    memcpy(GlobalLock(g),LockResource(LoadResource(nullptr,r)),SizeofResource(nullptr,r)); GlobalUnlock(g);
+    IStream* st; CreateStreamOnHGlobal(g,TRUE,&st);
+    Bitmap b(st); Bitmap* c=new Bitmap(b.GetWidth(),b.GetHeight(),PixelFormat32bppPARGB);
+    { Graphics gr(c); gr.DrawImage(&b,0,0,b.GetWidth(),b.GetHeight()); }
+    st->Release(); return c;
+}
 static void loadIcons(){
     for(int i=0;i<N;i++){
         HRSRC r=FindResourceW(nullptr,MAKEINTRESOURCEW(100+i),RT_RCDATA);
@@ -54,7 +64,7 @@ static void loadIcons(){
     }
 }
 static Img grab(){
-    RECT r=area; if(full||IsRectEmpty(&r)) r={0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN)};
+    RECT r={0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN)};
     Img m{r.right-r.left,r.bottom-r.top,{}}; m.p.resize(size_t(m.w)*m.h);
     HDC s=GetDC(nullptr),d=CreateCompatibleDC(s); HBITMAP b=CreateCompatibleBitmap(s,m.w,m.h); HGDIOBJ o=SelectObject(d,b);
     BitBlt(d,0,0,m.w,m.h,s,r.left,r.top,SRCCOPY); SelectObject(d,o);
@@ -74,36 +84,34 @@ static void remember(){
     }
     found=total; if(changed) redraw();
 }
+static int got(int c,int& need);
+static void popCheck(){
+    if(!popOn||sel) return;
+    ULONGLONG now=GetTickCount64(); std::vector<int> ready; bool due=false;
+    for(int i=0;i<NC;i++){ int need; if(got(i,need)!=need) continue; ready.push_back(i);
+        if(!popped[i]||now-popped[i]>=ULONGLONG(popEvery)*1000) due=true; }
+    if(!due) return;
+    for(int i:ready) popped[i]=now;
+    popShow(ready);
+}
 static void forget(){ cur.assign(N,0); have.assign(N,0); last.clear(); found=0; unknownCells=0; }
 static void scan(bool force){
     nextScan=GetTickCount64()+SCAN_MS;
     Img m=grab();
     if(force||m.p!=last){
         last=m.p; cur.assign(N,0); unknownCells=0; scanned=true;
-        RECT r=area; if(full||IsRectEmpty(&r)) r={0,0,0,0};   // левый верхний угол снимка
         for(const Cell& c:cells(m)){
-            POINT p={r.left+c.x+c.w/2,r.top+c.y+c.h/2};
+            POINT p={c.x+c.w/2,c.y+c.h/2};
             if(GetAncestor(WindowFromPoint(p),GA_ROOT)==win) continue;   // иконки в окне самой программы не считаем
             float sc; int i=best(cellSig(m,c),sigs,sc); if(i>=0){cur[i]+=cellCount(m,c);} else unknownCells++; }
         redraw();
     }
     remember();
+    popCheck();
 }
 
-// Автозапуск: запись в HKCU\...\Run, права администратора не нужны.
-static const wchar_t* RUN_KEY=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-static const wchar_t* RUN_NAME=L"CollectionScanner";
-static bool autostart=false;
-static bool autostartOn(){ return RegGetValueW(HKEY_CURRENT_USER,RUN_KEY,RUN_NAME,RRF_RT_REG_SZ,nullptr,nullptr,nullptr)==ERROR_SUCCESS; }
-static void setAutostart(bool on){
-    HKEY k; if(RegOpenKeyExW(HKEY_CURRENT_USER,RUN_KEY,0,KEY_SET_VALUE,&k)==ERROR_SUCCESS){
-        if(on){ std::wstring v=L"\""+update::exePath()+L"\" --tray";
-            RegSetValueExW(k,RUN_NAME,0,REG_SZ,(const BYTE*)v.c_str(),DWORD((v.size()+1)*sizeof(wchar_t))); }
-        else RegDeleteValueW(k,RUN_NAME);
-        RegCloseKey(k);
-    }
-    autostart=autostartOn();
-}
+// Автозапуска больше нет: убираем запись, оставленную прошлыми версиями.
+static void removeAutostart(){ RegDeleteKeyValueW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",L"CollectionScanner"); }
 static void setRunning(bool on){
     if(running==on) return;
     running=on; if(on) scan(true); redraw();
@@ -115,14 +123,21 @@ static void addTray(){
     nid.hIcon=(HICON)LoadImageW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(1),IMAGE_ICON,GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),0);
     wcscpy(nid.szTip,L"Сканер коллекций"); Shell_NotifyIconW(NIM_ADD,&nid);
 }
+static void popPreview(){
+    std::vector<int> v; for(int i=0;i<NC;i++){int n; if(got(i,n)==n) v.push_back(i);}
+    if(v.empty()) for(int i=0;i<NC;i++) if(COLS[i].gold==tab){v.push_back(i);break;}   // пример, пока готовых нет
+    popShow(v);
+}
 static void trayMenu(){
     HMENU m=CreatePopupMenu(); POINT p; GetCursorPos(&p);
     AppendMenuW(m,MF_STRING,1,L"Открыть"); AppendMenuW(m,MF_STRING,2,running?L"Стоп":L"Старт");
-    AppendMenuW(m,MF_STRING|(autostart?MF_CHECKED:0),4,L"Запускать при включении ПК");
+    AppendMenuW(m,MF_STRING|(popOn?MF_CHECKED:0),5,L"Всплывающий показ коллекций"); AppendMenuW(m,MF_STRING,6,L"Показать сейчас");
     AppendMenuW(m,MF_SEPARATOR,0,nullptr); AppendMenuW(m,MF_STRING,3,L"Выход");
     SetForegroundWindow(win);
     int id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,win,nullptr); DestroyMenu(m);
-    if(id==1) showWindow(); if(id==2) setRunning(!running); if(id==3) DestroyWindow(win); if(id==4){ setAutostart(!autostart); redraw(); }
+    if(id==1) showWindow(); if(id==2) setRunning(!running); if(id==3) DestroyWindow(win);
+    if(id==5){ popOn=!popOn; popSave(); if(!popOn&&pop) DestroyWindow(pop); }
+    if(id==6) popPreview();
 }
 static int got(int c,int& need){ int g=0; need=0; for(int k=0;k<COLS[c].n;k++){g+=min(have[COLS[c].item[k]],COLS[c].qty[k]); need+=COLS[c].qty[k];} return g; }
 static std::vector<int> visibleCols(){
@@ -147,7 +162,7 @@ static void text(Graphics& g,const std::wstring& s,RectF r,float size,Color c,bo
 static const Color BG(255,15,17,23),PANEL(255,24,27,36),LINE(255,40,45,60),TXT(255,232,234,242),MUTED(255,134,141,165),
     ACC(255,108,99,255),ACC2(255,132,124,255),GOLD(255,233,184,72),PURPLE(255,170,110,245),GREEN(255,72,208,140),RED(255,242,96,110),GRAY(255,32,36,47);
 
-static const RectF B_AREA(16,76,176,42),B_START(202,76,120,42),B_STOP(330,76,120,42),B_AUTO(464,76,230,42),B_TAB0(16,210,180,34),B_TAB1(204,210,180,34);
+static const RectF B_START(16,76,120,42),B_STOP(144,76,120,42),B_TAB0(16,210,180,34),B_TAB1(204,210,180,34),B_POP(272,76,176,42),B_TEST(456,76,176,42);
 static void paint(Graphics& g){
     g.Clear(BG); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
     g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
@@ -174,21 +189,19 @@ static void paint(Graphics& g){
         }
         y+=CARD;
     }
-    if(v.empty()) text(g,scanned?L"Предметы из коллекций не найдены.\nОткрой инвентарь и проверь область."
-        :L"Выбери область инвентаря.\nДальше сканирование идёт само раз в 5 секунд, пока нажат «Старт».",RectF(16,LIST_Y,W-32,200),15,MUTED,false,1);
+    if(v.empty()) text(g,scanned?L"Предметы из коллекций не найдены.\nОткрой инвентарь."
+        :L"Открой инвентарь.\nЭкран сканируется сам раз в 5 секунд, пока нажат «Старт».",RectF(16,LIST_Y,W-32,200),15,MUTED,false,1);
 
     SolidBrush bg(BG); g.FillRectangle(&bg,0,0,W,LIST_Y);   // шапка поверх прокрутки
     g.DrawImage(logo,RectF(16,16,44,44));
     std::string ver=APP_VERSION;
     text(g,L"v"+std::wstring(ver.begin(),ver.end()),RectF(70,28,340,20),12,MUTED);
     text(g,updText,RectF(W-380.f,16,364,28),12,MUTED,false,2);
-    box(g,B_AREA,10,hover==1?ACC2:ACC); text(g,L"Выбрать область",B_AREA,14,Color(255,255,255,255),true,1);
     box(g,B_START,10,running?GREEN:PANEL,hover==2?ACC:running?GREEN:LINE); text(g,L"▶  Старт",B_START,14,running?BG:TXT,true,1);
-    box(g,RectF(B_AUTO.X,88,18,18),4,autostart?ACC:PANEL,hover==6||autostart?ACC:MUTED);
-    if(autostart) text(g,L"✔",RectF(B_AUTO.X,87,18,20),12,TXT,true,1);
-    text(g,L"Запускать при включении ПК",RectF(B_AUTO.X+26,76,210,42),13,TXT);
     box(g,B_TAB0,9,tab==0?ACC:PANEL,hover==4?ACC2:LINE); text(g,L"Фиолетовые",B_TAB0,13,TXT,true,1);
     box(g,B_TAB1,9,tab==1?ACC:PANEL,hover==5?ACC2:LINE); text(g,L"Золотые",B_TAB1,13,TXT,true,1);
+    box(g,B_POP,10,PANEL,hover==7?ACC2:LINE); text(g,L"Место показа",B_POP,13,TXT,true,1);
+    box(g,B_TEST,10,PANEL,hover==8?ACC2:LINE); text(g,L"Проверить показ",B_TEST,13,TXT,true,1);
     box(g,B_STOP,10,running?PANEL:RED,hover==3?ACC:running?LINE:RED); text(g,L"■  Стоп",B_STOP,14,running?TXT:BG,true,1);
     int ready=0; for(int i=0;i<NC;i++){int n; if(got(i,n)==n) ready++;}
     std::wstring val[3]={std::to_wstring(found),std::to_wstring(unknownCells),std::to_wstring(ready)};
@@ -220,15 +233,15 @@ static LRESULT CALLBACK selProc(HWND h,UINT m,WPARAM w,LPARAM l){
     if(m==WM_LBUTTONUP&&drag){drag=false;ReleaseCapture();b=p;
         RECT r={min(a.x,b.x),min(a.y,b.y),max(a.x,b.x),max(a.y,b.y)};
         bool ok=r.right-r.left>40&&r.bottom-r.top>40;
-        if(ok){forget();area=r;if(FILE*f=_wfopen(ini.c_str(),L"w")){fprintf(f,"%ld %ld %ld %ld",r.left,r.top,r.right,r.bottom);fclose(f);}}
-        DestroyWindow(h); if(ok){if(running) scan(true);} redraw(); return 0;}
+        if(ok){popArea=r;popOn=true;popSave();}
+        DestroyWindow(h); if(ok) popPreview(); redraw(); return 0;}
     if(m==WM_KEYDOWN&&w==VK_ESCAPE) DestroyWindow(h);
     if(m==WM_DESTROY) sel=nullptr;
     return DefWindowProcW(h,m,w,l);
 }
 static int hit(LPARAM l){
     PointF p(GET_X_LPARAM(l)/ui,GET_Y_LPARAM(l)/ui);
-    return B_AREA.Contains(p)?1:B_START.Contains(p)?2:B_STOP.Contains(p)?3:B_TAB0.Contains(p)?4:B_TAB1.Contains(p)?5:B_AUTO.Contains(p)?6:0;
+    return B_START.Contains(p)?2:B_STOP.Contains(p)?3:B_TAB0.Contains(p)?4:B_TAB1.Contains(p)?5:B_POP.Contains(p)?7:B_TEST.Contains(p)?8:0;
 }
 static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
     if(taskbarMsg&&m==taskbarMsg){ addTray(); return 0; }   // проводник перезапустился
@@ -257,16 +270,16 @@ static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
     case WM_SETCURSOR: if(hover&&LOWORD(l)==HTCLIENT){SetCursor(LoadCursor(0,IDC_HAND));return TRUE;} break;
     case WM_MOUSEWHEEL: scroll=max(0,min(maxScroll(),scroll-GET_WHEEL_DELTA_WPARAM(w)/2)); redraw(); return 0;
     case WM_LBUTTONUP: switch(hit(l)){
-        case 1: sel=CreateWindowExW(WS_EX_TOPMOST|WS_EX_LAYERED,L"sel",L"",WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),h,0,0,0);
+        case 7: if(pop) DestroyWindow(pop); sel=CreateWindowExW(WS_EX_TOPMOST|WS_EX_LAYERED,L"sel",L"",WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),h,0,0,0);
             SetLayeredWindowAttributes(sel,0,90,LWA_ALPHA);ShowWindow(sel,SW_SHOW);SetForegroundWindow(sel); break;
+        case 8: popPreview(); break;
         case 2: setRunning(true); break;
         case 3: setRunning(false); break;
-        case 6: setAutostart(!autostart); break;
         case 4: tab=0; scroll=0; break;
         case 5: tab=1; scroll=0; break;
         } redraw(); return 0;
     case WM_TIMER:
-        if(running&&!sel&&GetTickCount64()>=nextScan) scan(false);   // без области — весь экран
+        if(running&&!sel&&GetTickCount64()>=nextScan) scan(false);   // весь экран
         if(GetTickCount64()>=nextUpd) checkUpdate();
         if(pending&&!sel) relaunch();
         return 0;
@@ -285,14 +298,14 @@ int WINAPI wWinMain(HINSTANCE in,HINSTANCE,PWSTR args,int){
         if(HWND other=FindWindowW(L"rrs",nullptr)){ AllowSetForegroundWindow(ASFW_ANY); PostMessageW(other,WM_APP+2,0,0); return 0; }
     if(update::apply()&&update::restart(GetCommandLineW())) return 0;
     ULONG_PTR tok; GdiplusStartupInput gi; GdiplusStartup(&tok,&gi,nullptr);
-    loadIcons(); loadLogo();
-    if(autostartOn()) setAutostart(true);   // обновить путь, если exe переместили
-    ini=update::exePath()+L".area";
-    if(FILE*f=_wfopen(ini.c_str(),L"r")){ if(fscanf(f,"%ld %ld %ld %ld",&area.left,&area.top,&area.right,&area.bottom)!=4) area={}; fclose(f);}
+    loadIcons(); loadLogo(); popLoad();
+    for(int i=0;i<N;i++) full64[i]=resImage(300+i);
+    removeAutostart();
     HDC dc=GetDC(nullptr); ui=GetDeviceCaps(dc,LOGPIXELSX)/96.f; ReleaseDC(nullptr,dc);
     ui=min(ui,(GetSystemMetrics(SM_CYSCREEN)-110)/float(H));   // чтобы окно влезало в экран
     WNDCLASSW c={}; c.hInstance=in; c.lpfnWndProc=proc; c.lpszClassName=L"rrs"; c.hIcon=LoadIconW(in,MAKEINTRESOURCEW(1)); c.hCursor=LoadCursor(0,IDC_ARROW); RegisterClassW(&c);
     c.lpfnWndProc=selProc; c.lpszClassName=L"sel"; c.hbrBackground=(HBRUSH)GetStockObject(BLACK_BRUSH); c.hCursor=LoadCursor(0,IDC_CROSS); RegisterClassW(&c);
+    WNDCLASSW pc={}; pc.hInstance=in; pc.lpfnWndProc=popProc; pc.lpszClassName=L"rrpop"; RegisterClassW(&pc);
     DWORD st=WS_OVERLAPPEDWINDOW; RECT r={0,0,LONG(W*ui),LONG(H*ui)}; AdjustWindowRect(&r,st,FALSE);
     win=CreateWindowW(L"rrs",L"Сканер коллекций",st,100,40,r.right-r.left,r.bottom-r.top,0,0,in,0);
     BOOL dark=TRUE; DwmSetWindowAttribute(win,20,&dark,sizeof(dark));
