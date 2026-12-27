@@ -162,12 +162,35 @@ static void text(Graphics& g,const std::wstring& s,RectF r,float size,Color c,bo
 static const Color BG(255,15,17,23),PANEL(255,24,27,36),LINE(255,40,45,60),TXT(255,232,234,242),MUTED(255,134,141,165),
     ACC(255,108,99,255),ACC2(255,132,124,255),GOLD(255,233,184,72),PURPLE(255,170,110,245),GREEN(255,72,208,140),RED(255,242,96,110),GRAY(255,32,36,47);
 
-static const RectF B_START(16,76,120,42),B_STOP(144,76,120,42),B_TAB0(16,210,180,34),B_TAB1(204,210,180,34),B_POP(272,76,176,42),B_TEST(456,76,176,42);
+static const RectF B_START(16,76,120,42),B_STOP(144,76,120,42),B_TAB0(16,210,180,34),B_TAB1(204,210,180,34),B_GEAR(272,76,42,42),
+    C_ON(32,190,420,32),B_EM(300,236,36,34),B_EP(440,236,36,34),B_DM(300,280,36,34),B_DP(440,280,36,34),
+    B_POP(32,336,176,42),B_TEST(220,336,176,42);
+static bool settings=false;
+static void gear(Graphics& g,float cx,float cy,Color c,Color hole){
+    SolidBrush b(c),h(hole);
+    for(int i=0;i<8;i++){ GraphicsState s=g.Save(); g.TranslateTransform(cx,cy); g.RotateTransform(i*45.f); g.FillRectangle(&b,-2.5f,-12.f,5.f,7.f); g.Restore(s); }
+    g.FillEllipse(&b,cx-8,cy-8,16.f,16.f); g.FillEllipse(&h,cx-3.5f,cy-3.5f,7.f,7.f);
+}
+static void paintSettings(Graphics& g){
+    box(g,RectF(16,132,W-32,268),12,PANEL,LINE);
+    text(g,L"Настройки показа",RectF(32,146,300,30),16,TXT,true);
+    box(g,RectF(32,197,18,18),4,popOn?ACC:GRAY,popOn||hover==9?ACC:MUTED);
+    if(popOn) text(g,L"✔",RectF(32,196,18,20),12,TXT,true,1);
+    text(g,L"Показывать готовые коллекции",RectF(60,190,390,32),13,TXT);
+    text(g,L"Повторять каждые",RectF(32,236,250,34),13,TXT);
+    text(g,L"Длительность показа",RectF(32,280,250,34),13,TXT);
+    text(g,std::to_wstring(popEvery)+L" сек",RectF(336,236,104,34),14,TXT,true,1);
+    text(g,std::to_wstring(popSec)+L" сек",RectF(336,280,104,34),14,TXT,true,1);
+    const RectF* r[4]={&B_EM,&B_EP,&B_DM,&B_DP};
+    for(int i=0;i<4;i++){ box(g,*r[i],8,GRAY,hover==10+i?ACC2:LINE); text(g,i%2?L"+":L"−",*r[i],18,TXT,true,1); }
+    box(g,B_POP,10,GRAY,hover==7?ACC2:LINE); text(g,L"Место показа",B_POP,13,TXT,true,1);
+    box(g,B_TEST,10,GRAY,hover==8?ACC2:LINE); text(g,L"Проверить показ",B_TEST,13,TXT,true,1);
+}
 static void paint(Graphics& g){
     g.Clear(BG); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
     g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
 
-    std::vector<int> v=visibleCols();
+    std::vector<int> v; if(!settings) v=visibleCols();
     int y=LIST_Y-scroll;
     for(int ci:v){
         const Col& c=COLS[ci]; int need,gt=got(ci,need); bool done=gt==need; Color tier=c.gold?GOLD:PURPLE;
@@ -189,7 +212,7 @@ static void paint(Graphics& g){
         }
         y+=CARD;
     }
-    if(v.empty()) text(g,scanned?L"Предметы из коллекций не найдены.\nОткрой инвентарь."
+    if(v.empty()&&!settings) text(g,scanned?L"Предметы из коллекций не найдены.\nОткрой инвентарь."
         :L"Открой инвентарь.\nЭкран сканируется сам раз в 5 секунд, пока нажат «Старт».",RectF(16,LIST_Y,W-32,200),15,MUTED,false,1);
 
     SolidBrush bg(BG); g.FillRectangle(&bg,0,0,W,LIST_Y);   // шапка поверх прокрутки
@@ -198,11 +221,11 @@ static void paint(Graphics& g){
     text(g,L"v"+std::wstring(ver.begin(),ver.end()),RectF(70,28,340,20),12,MUTED);
     text(g,updText,RectF(W-380.f,16,364,28),12,MUTED,false,2);
     box(g,B_START,10,running?GREEN:PANEL,hover==2?ACC:running?GREEN:LINE); text(g,L"▶  Старт",B_START,14,running?BG:TXT,true,1);
+    box(g,B_STOP,10,running?PANEL:RED,hover==3?ACC:running?LINE:RED); text(g,L"■  Стоп",B_STOP,14,running?TXT:BG,true,1);
+    box(g,B_GEAR,10,settings?ACC:PANEL,hover==15?ACC2:LINE); gear(g,B_GEAR.X+21,B_GEAR.Y+21,TXT,settings?ACC:PANEL);
+    if(settings){ paintSettings(g); return; }
     box(g,B_TAB0,9,tab==0?ACC:PANEL,hover==4?ACC2:LINE); text(g,L"Фиолетовые",B_TAB0,13,TXT,true,1);
     box(g,B_TAB1,9,tab==1?ACC:PANEL,hover==5?ACC2:LINE); text(g,L"Золотые",B_TAB1,13,TXT,true,1);
-    box(g,B_POP,10,PANEL,hover==7?ACC2:LINE); text(g,L"Место показа",B_POP,13,TXT,true,1);
-    box(g,B_TEST,10,PANEL,hover==8?ACC2:LINE); text(g,L"Проверить показ",B_TEST,13,TXT,true,1);
-    box(g,B_STOP,10,running?PANEL:RED,hover==3?ACC:running?LINE:RED); text(g,L"■  Стоп",B_STOP,14,running?TXT:BG,true,1);
     int ready=0; for(int i=0;i<NC;i++){int n; if(got(i,n)==n) ready++;}
     std::wstring val[3]={std::to_wstring(found),std::to_wstring(unknownCells),std::to_wstring(ready)};
     const wchar_t* cap[3]={L"Найдено предметов",L"Не распознано",L"Готовых коллекций"};
@@ -241,7 +264,11 @@ static LRESULT CALLBACK selProc(HWND h,UINT m,WPARAM w,LPARAM l){
 }
 static int hit(LPARAM l){
     PointF p(GET_X_LPARAM(l)/ui,GET_Y_LPARAM(l)/ui);
-    return B_START.Contains(p)?2:B_STOP.Contains(p)?3:B_TAB0.Contains(p)?4:B_TAB1.Contains(p)?5:B_POP.Contains(p)?7:B_TEST.Contains(p)?8:0;
+    if(B_START.Contains(p)) return 2;
+    if(B_STOP.Contains(p)) return 3;
+    if(B_GEAR.Contains(p)) return 15;
+    if(!settings) return B_TAB0.Contains(p)?4:B_TAB1.Contains(p)?5:0;
+    return B_POP.Contains(p)?7:B_TEST.Contains(p)?8:C_ON.Contains(p)?9:B_EM.Contains(p)?10:B_EP.Contains(p)?11:B_DM.Contains(p)?12:B_DP.Contains(p)?13:0;
 }
 static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
     if(taskbarMsg&&m==taskbarMsg){ addTray(); return 0; }   // проводник перезапустился
@@ -273,6 +300,12 @@ static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
         case 7: if(pop) DestroyWindow(pop); sel=CreateWindowExW(WS_EX_TOPMOST|WS_EX_LAYERED,L"sel",L"",WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),h,0,0,0);
             SetLayeredWindowAttributes(sel,0,90,LWA_ALPHA);ShowWindow(sel,SW_SHOW);SetForegroundWindow(sel); break;
         case 8: popPreview(); break;
+        case 15: settings=!settings; break;
+        case 9: popOn=!popOn; popSave(); if(!popOn&&pop) DestroyWindow(pop); break;
+        case 10: popEvery=max(30,popEvery-30); popSave(); break;
+        case 11: popEvery=min(36000,popEvery+30); popSave(); break;
+        case 12: popSec=max(1,popSec-1); popSave(); break;
+        case 13: popSec=min(30,popSec+1); popSave(); break;
         case 2: setRunning(true); break;
         case 3: setRunning(false); break;
         case 4: tab=0; scroll=0; break;
