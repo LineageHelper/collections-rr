@@ -5,19 +5,22 @@ static std::wstring popIni;
 static Bitmap* full64[N];                    // значки в исходном размере
 static std::vector<ULONGLONG> popped(NC,0);  // когда коллекцию показывали
 static HWND pop;
+static int popScale=0;          // размер показа в процентах; 0 — «Авто», по выбранной области
+static ULONGLONG popGone=0;     // когда всплывающее окно закрылось
 
 static void popSave(){ if(FILE*f=_wfopen(popIni.c_str(),L"w")){
-    fprintf(f,"%ld %ld %ld %ld %d %d %d 2 %d",popArea.left,popArea.top,popArea.right,popArea.bottom,popEvery,popSec,popOn?1:0,memMin); fclose(f);} }
+    fprintf(f,"%ld %ld %ld %ld %d %d %d 2 %d %d",popArea.left,popArea.top,popArea.right,popArea.bottom,popEvery,popSec,popOn?1:0,memMin,popScale); fclose(f);} }
 static void popLoad(){
     popIni=update::exePath()+L".popup";
-    if(FILE*f=_wfopen(popIni.c_str(),L"r")){ RECT r={}; int m=300,s=3,on=1,fmt=0,mem=5;
-        int n=fscanf(f,"%ld %ld %ld %ld %d %d %d %d %d",&r.left,&r.top,&r.right,&r.bottom,&m,&s,&on,&fmt,&mem); fclose(f);
+    if(FILE*f=_wfopen(popIni.c_str(),L"r")){ RECT r={}; int m=300,s=3,on=1,fmt=0,mem=5,sc=0;
+        int n=fscanf(f,"%ld %ld %ld %ld %d %d %d %d %d %d",&r.left,&r.top,&r.right,&r.bottom,&m,&s,&on,&fmt,&mem,&sc); fclose(f);
+        if(n>=10&&sc>=50&&sc<=300) popScale=sc;
         if(n>=4) popArea=r; if(n>=9&&mem>=1&&mem<=60) memMin=mem; if(n>=8&&m>0) popEvery=m; if(n>=6&&s>0&&s<=60) popSec=s; if(n>=7) popOn=on!=0; if(n<8) popSave(); }   // старый файл: там были минуты
     else popSave();
 }
 static LRESULT CALLBACK popProc(HWND h,UINT m,WPARAM w,LPARAM l){
     if(m==WM_TIMER){ DestroyWindow(h); return 0; }
-    if(m==WM_DESTROY) pop=nullptr;
+    if(m==WM_DESTROY){ pop=nullptr; popGone=GetTickCount64(); }
     return DefWindowProcW(h,m,w,l);
 }
 // строка: подпись сверху, под ней предметы коллекции
@@ -54,7 +57,10 @@ static void popShow(const std::vector<int>& list){
     // все строки вписываются в выбранную область; если их много — в несколько столбцов
     float aw=float(a.right-a.left),ah=float(a.bottom-a.top); int n=int(list.size()),cols=1; float k=0;
     for(int c=1;c<=n;c++){ int rows=(n+c-1)/c; float z=min(aw/(384.f*c),ah/(128.f*rows)); if(z>k){k=z;cols=c;} }
-    k=min(k,2.5f); int rows=(n+cols-1)/cols, w=max(1,int(384*cols*k)), h=max(1,int(128*rows*k));
+    k=min(k,2.5f);
+    if(popScale){   // размер задан вручную, но не больше экрана
+        int rr=(n+cols-1)/cols; k=min(popScale/100.f,min(sw/(384.f*cols),sh/(128.f*rr))); }
+    int rows=(n+cols-1)/cols, w=max(1,int(384*cols*k)), h=max(1,int(128*rows*k));
     BITMAPINFO bi={{sizeof(BITMAPINFOHEADER),w,-h,1,32,BI_RGB}}; void* bits=nullptr;
     HDC s=GetDC(nullptr),d=CreateCompatibleDC(s);
     HBITMAP bm=CreateDIBSection(s,&bi,DIB_RGB_COLORS,&bits,nullptr,0); HGDIOBJ old=SelectObject(d,bm);
@@ -63,9 +69,12 @@ static void popShow(const std::vector<int>& list){
       for(int c=0;c<cols;c++){ std::vector<int> part; for(int r=0;r<rows&&c*rows+r<n;r++) part.push_back(list[c*rows+r]);
           g.ResetTransform(); g.ScaleTransform(k,k); g.TranslateTransform(384.f*c,0); popDraw(g,part); } }
     pop=CreateWindowExW(WS_EX_TOPMOST|WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,L"rrpop",L"",WS_POPUP,0,0,w,h,0,0,0,0);
-    POINT dst={a.left+(a.right-a.left-w)/2,a.top+(a.bottom-a.top-h)/2},src={0,0}; SIZE sz={w,h}; BLENDFUNCTION bf={AC_SRC_OVER,0,255,AC_SRC_ALPHA};
+    POINT dst={a.left+(a.right-a.left-w)/2,a.top+(a.bottom-a.top-h)/2},src={0,0};
+    // крупный показ не должен уезжать за край экрана
+    int vx=GetSystemMetrics(SM_XVIRTUALSCREEN),vy=GetSystemMetrics(SM_YVIRTUALSCREEN);
+    dst.x=max((LONG)vx,min(dst.x,(LONG)(vx+GetSystemMetrics(SM_CXVIRTUALSCREEN)-w)));
+    dst.y=max((LONG)vy,min(dst.y,(LONG)(vy+GetSystemMetrics(SM_CYVIRTUALSCREEN)-h))); SIZE sz={w,h}; BLENDFUNCTION bf={AC_SRC_OVER,0,255,AC_SRC_ALPHA};
     UpdateLayeredWindow(pop,s,&dst,&sz,d,&src,0,&bf,ULW_ALPHA);
-    SetWindowDisplayAffinity(pop,0x11);   // не попадает в снимок сканера (Windows 10 2004+)
     ShowWindow(pop,SW_SHOWNOACTIVATE); SetTimer(pop,1,popSec*1000,nullptr);
     SelectObject(d,old); DeleteObject(bm); DeleteDC(d); ReleaseDC(nullptr,s);
 }

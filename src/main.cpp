@@ -18,7 +18,7 @@ using namespace Gdiplus;
 static const int N=sizeof(ITEMS)/sizeof(*ITEMS), NC=sizeof(COLS)/sizeof(*COLS);
 static int memMin=5;   // сколько помнить пропавший из кадра предмет
 static const ULONGLONG SCAN_MS=5*1000, UPD_MS=20*60*1000;
-static const int LIST_Y=256,CARD=94,MIN_W=720,MIN_H=460;
+static const int LIST_Y=256,CARD=94,MIN_W=720,MIN_H=500;
 static int W=760,H=700;   // размер клиентской области в логических пикселях
 
 static HWND win,sel; static bool running=true; static int tab=0;   // 0 — фиолетовые, 1 — золотые
@@ -97,6 +97,9 @@ static void popCheck(){
 }
 static void forget(){ cur.assign(N,0); have.assign(N,0); last.clear(); found=0; unknownCells=0; }
 static void scan(bool force){
+    // Показ виден на снимках экрана, поэтому пока он открыт (и мгновение после) не сканируем:
+    // иначе программа посчитает собственные значки или не увидит предметы под ними.
+    if(pop||GetTickCount64()-popGone<300){ if(force){ last.clear(); nextScan=0; } return; }
     nextScan=GetTickCount64()+SCAN_MS;
     Img m=grab();
     if(force||m.p!=last){
@@ -166,7 +169,8 @@ static const Color BG(255,15,17,23),PANEL(255,24,27,36),LINE(255,40,45,60),TXT(2
 static const RectF B_START(16,76,120,42),B_STOP(144,76,120,42),B_TAB0(16,210,180,34),B_TAB1(204,210,180,34),B_GEAR(272,76,42,42),
     C_ON(32,190,420,32),B_EM(300,236,36,34),B_EP(440,236,36,34),B_DM(300,280,36,34),B_DP(440,280,36,34),
     B_MM(300,324,36,34),B_MP(440,324,36,34),
-    B_POP(32,380,176,42),B_TEST(220,380,176,42),B_CLR(408,380,176,42);
+    B_SM(300,368,36,34),B_SP(440,368,36,34),
+    B_POP(32,424,176,42),B_TEST(220,424,176,42),B_CLR(408,424,176,42);
 static bool settings=false;
 static void gear(Graphics& g,float cx,float cy,Color c,Color hole){
     SolidBrush b(c),h(hole);
@@ -174,7 +178,7 @@ static void gear(Graphics& g,float cx,float cy,Color c,Color hole){
     g.FillEllipse(&b,cx-8,cy-8,16.f,16.f); g.FillEllipse(&h,cx-3.5f,cy-3.5f,7.f,7.f);
 }
 static void paintSettings(Graphics& g){
-    box(g,RectF(16,132,W-32,306),12,PANEL,LINE);
+    box(g,RectF(16,132,W-32,350),12,PANEL,LINE);
     text(g,L"Настройки показа",RectF(32,146,300,30),16,TXT,true);
     box(g,RectF(32,197,18,18),4,popOn?ACC:GRAY,popOn||hover==9?ACC:MUTED);
     if(popOn) text(g,L"✔",RectF(32,196,18,20),12,TXT,true,1);
@@ -185,10 +189,12 @@ static void paintSettings(Graphics& g){
     text(g,std::to_wstring(popSec)+L" сек",RectF(336,280,104,34),14,TXT,true,1);
     text(g,L"Помнить предметы",RectF(32,324,250,34),13,TXT);
     text(g,std::to_wstring(memMin)+L" мин",RectF(336,324,104,34),14,TXT,true,1);
+    text(g,L"Размер показа",RectF(32,368,250,34),13,TXT);
+    text(g,popScale?std::to_wstring(popScale)+L" %":std::wstring(L"Авто"),RectF(336,368,104,34),14,TXT,true,1);
     box(g,B_CLR,10,GRAY,hover==18?ACC2:LINE); text(g,L"Очистить память",B_CLR,13,TXT,true,1);
-    const RectF* r[6]={&B_EM,&B_EP,&B_DM,&B_DP,&B_MM,&B_MP}; const int id[6]={10,11,12,13,16,17};
-    for(int i=0;i<6;i++){ box(g,*r[i],8,GRAY,hover==id[i]?ACC2:LINE); text(g,i%2?L"+":L"−",*r[i],18,TXT,true,1); }
-    box(g,B_POP,10,GRAY,hover==7?ACC2:LINE); text(g,L"Место показа",B_POP,13,TXT,true,1);
+    const RectF* r[8]={&B_EM,&B_EP,&B_DM,&B_DP,&B_MM,&B_MP,&B_SM,&B_SP}; const int id[8]={10,11,12,13,16,17,19,20};
+    for(int i=0;i<8;i++){ box(g,*r[i],8,GRAY,hover==id[i]?ACC2:LINE); text(g,i%2?L"+":L"−",*r[i],18,TXT,true,1); }
+    box(g,B_POP,10,GRAY,hover==7?ACC2:LINE); text(g,L"Область показа",B_POP,13,TXT,true,1);
     box(g,B_TEST,10,GRAY,hover==8?ACC2:LINE); text(g,L"Проверить показ",B_TEST,13,TXT,true,1);
 }
 static void paint(Graphics& g){
@@ -255,16 +261,36 @@ static void relaunch(){
     else { updText=L"Обновлено — перезапусти программу"; redraw(); }
 }
 static POINT a,b; static bool drag;
+static RECT dragRect(){ return {min(a.x,b.x),min(a.y,b.y),max(a.x,b.x),max(a.y,b.y)}; }
+static void selPaint(HWND h){
+    PAINTSTRUCT ps; HDC dc=BeginPaint(h,&ps); RECT rc; GetClientRect(h,&rc);
+    { Bitmap back(rc.right,rc.bottom,PixelFormat32bppPARGB); Graphics g(&back);
+      g.Clear(Color(255,0,0,0)); g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+      // подсказка — вверху по центру основного монитора
+      float px=-float(GetSystemMetrics(SM_XVIRTUALSCREEN)),py=-float(GetSystemMetrics(SM_YVIRTUALSCREEN));
+      text(g,L"Зажми левую кнопку мыши и растяни область показа. Esc или правая кнопка — отмена",
+          RectF(px,py+24*ui,float(GetSystemMetrics(SM_CXSCREEN)),40*ui),20*ui,Color(255,255,255,255),true,1);
+      if(drag){ RECT r=dragRect(); int w=r.right-r.left,hh=r.bottom-r.top;
+          SolidBrush fill(ACC); g.FillRectangle(&fill,(INT)r.left,(INT)r.top,w,hh);
+          Pen pen(Color(255,255,255,255),3*ui); g.DrawRectangle(&pen,(INT)r.left,(INT)r.top,w,hh);
+          text(g,std::to_wstring(w)+L" × "+std::to_wstring(hh),RectF(float(r.left),float(r.top),max(float(w),160*ui),34*ui),18*ui,Color(255,255,255,255),true,1); }
+      Graphics(dc).DrawImage(&back,0,0,rc.right,rc.bottom); }
+    EndPaint(h,&ps);
+}
 static LRESULT CALLBACK selProc(HWND h,UINT m,WPARAM w,LPARAM l){
     POINT p={GET_X_LPARAM(l),GET_Y_LPARAM(l)};
-    if(m==WM_LBUTTONDOWN){a=p;drag=true;SetCapture(h);}
+    if(m==WM_PAINT){ selPaint(h); return 0; }
+    if(m==WM_ERASEBKGND) return 1;
+    if(m==WM_LBUTTONDOWN){a=b=p;drag=true;SetCapture(h);InvalidateRect(h,nullptr,FALSE);}
+    if(m==WM_MOUSEMOVE&&drag){b=p;InvalidateRect(h,nullptr,FALSE);}
     if(m==WM_LBUTTONUP&&drag){drag=false;ReleaseCapture();b=p;
-        RECT r={min(a.x,b.x),min(a.y,b.y),max(a.x,b.x),max(a.y,b.y)};
-        bool ok=r.right-r.left>40&&r.bottom-r.top>40;
-        if(ok){popArea=r;popOn=true;popSave();}
-        DestroyWindow(h); if(ok) popPreview(); redraw(); return 0;}
-    if(m==WM_KEYDOWN&&w==VK_ESCAPE) DestroyWindow(h);
-    if(m==WM_DESTROY) sel=nullptr;
+        RECT r=dragRect();
+        if(r.right-r.left<=40||r.bottom-r.top<=40){ InvalidateRect(h,nullptr,FALSE); return 0; }   // просто щелчок — ждём, пока растянут
+        OffsetRect(&r,GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN));
+        popArea=r; popOn=true; popScale=0; popSave();
+        DestroyWindow(h); popPreview(); redraw(); return 0;}
+    if((m==WM_KEYDOWN&&w==VK_ESCAPE)||m==WM_RBUTTONUP){ DestroyWindow(h); return 0; }
+    if(m==WM_DESTROY){ sel=nullptr; drag=false; }
     return DefWindowProcW(h,m,w,l);
 }
 static int hit(LPARAM l){
@@ -273,7 +299,7 @@ static int hit(LPARAM l){
     if(B_STOP.Contains(p)) return 3;
     if(B_GEAR.Contains(p)) return 15;
     if(!settings) return B_TAB0.Contains(p)?4:B_TAB1.Contains(p)?5:0;
-    return B_POP.Contains(p)?7:B_TEST.Contains(p)?8:C_ON.Contains(p)?9:B_EM.Contains(p)?10:B_EP.Contains(p)?11:B_DM.Contains(p)?12:B_DP.Contains(p)?13:B_MM.Contains(p)?16:B_MP.Contains(p)?17:B_CLR.Contains(p)?18:0;
+    return B_POP.Contains(p)?7:B_TEST.Contains(p)?8:C_ON.Contains(p)?9:B_EM.Contains(p)?10:B_EP.Contains(p)?11:B_DM.Contains(p)?12:B_DP.Contains(p)?13:B_MM.Contains(p)?16:B_MP.Contains(p)?17:B_CLR.Contains(p)?18:B_SM.Contains(p)?19:B_SP.Contains(p)?20:0;
 }
 static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
     if(taskbarMsg&&m==taskbarMsg){ addTray(); return 0; }   // проводник перезапустился
@@ -302,8 +328,9 @@ static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
     case WM_SETCURSOR: if(hover&&LOWORD(l)==HTCLIENT){SetCursor(LoadCursor(0,IDC_HAND));return TRUE;} break;
     case WM_MOUSEWHEEL: scroll=max(0,min(maxScroll(),scroll-GET_WHEEL_DELTA_WPARAM(w)/2)); redraw(); return 0;
     case WM_LBUTTONUP: switch(hit(l)){
-        case 7: if(pop) DestroyWindow(pop); sel=CreateWindowExW(WS_EX_TOPMOST|WS_EX_LAYERED,L"sel",L"",WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),h,0,0,0);
-            SetLayeredWindowAttributes(sel,0,90,LWA_ALPHA);ShowWindow(sel,SW_SHOW);SetForegroundWindow(sel); break;
+        case 7: if(pop) DestroyWindow(pop); sel=CreateWindowExW(WS_EX_TOPMOST|WS_EX_LAYERED|WS_EX_TOOLWINDOW,L"sel",L"",WS_POPUP,GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),GetSystemMetrics(SM_CYVIRTUALSCREEN),h,0,0,0);
+            SetLayeredWindowAttributes(sel,0,140,LWA_ALPHA);ShowWindow(sel,SW_SHOW);SetForegroundWindow(sel); break;
         case 8: popPreview(); break;
         case 15: settings=!settings; break;
         case 9: popOn=!popOn; popSave(); if(!popOn&&pop) DestroyWindow(pop); break;
@@ -314,6 +341,9 @@ static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
         case 16: memMin=max(1,memMin-1); popSave(); break;
         case 17: memMin=min(60,memMin+1); popSave(); break;
         case 18: forget(); break;
+        // из «Авто» любая кнопка даёт 100 %, ниже 50 % — снова «Авто»; каждое изменение сразу показывается на экране
+        case 19: popScale=!popScale?100:popScale<=50?0:popScale-25; popSave(); popPreview(); break;
+        case 20: popScale=popScale?min(300,popScale+25):100; popSave(); popPreview(); break;
         case 2: setRunning(true); break;
         case 3: setRunning(false); break;
         case 4: tab=0; scroll=0; break;
